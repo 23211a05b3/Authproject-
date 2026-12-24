@@ -35,11 +35,19 @@ class Database:
             if statement.strip():
                 self.execute(statement)
 
+from psycopg_pool import ConnectionPool
+from starlette.concurrency import run_in_threadpool
+
+if PG:
+    options=dict(sslmode='verify-full',sslrootcert='/etc/ssl/certs/ca-certificates.crt') if PROD else {}
+    pool=ConnectionPool(PG, min_size=1, max_size=5, timeout=12, open=True,
+                        kwargs=dict(connect_timeout=10,row_factory=dict_row,**options),
+                        check=ConnectionPool.check_connection)
+
 @contextmanager
 def db():
     if PG:
-        options=dict(sslmode='verify-full',sslrootcert='/etc/ssl/certs/ca-certificates.crt') if PROD else {}
-        with psycopg.connect(PG,connect_timeout=10,row_factory=dict_row,**options) as conn:
+        with pool.connection() as conn:
             yield Database(conn)
         return
     c = sqlite3.connect(DB, timeout=10)
@@ -134,6 +142,9 @@ async def submit(r:Request,path:str):
     except (ValueError,UnicodeError): return page(r,'Invalid request',LINKS,400)
     csrf=r.cookies.get('csrf','')
     if not csrf or not hmac.compare_digest(csrf.encode(),data.get('csrf','').encode()): return page(r,'Invalid form session','<p>Reload the form and try again.</p>'+LINKS,403)
+    return await run_in_threadpool(process_form,r,path,data)
+
+def process_form(r,path,data):
     now=int(time.time()); email=data.get('email','').strip().lower(); p=data.get('password','')
     if path=='logout':
         with db() as c: c.execute('DELETE FROM sessions WHERE token=?',(digest(r.cookies.get('session','')),))
