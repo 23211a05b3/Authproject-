@@ -1,0 +1,135 @@
+import os, sqlite3, secrets, hashlib, hmac, time, re, html, smtplib, ssl
+from email.message import EmailMessage
+from urllib.parse import parse_qs
+from contextlib import contextmanager
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+PROD = os.getenv('APP_ENV') == 'production'
+DB = os.getenv('DATABASE_PATH', 'auth.db')
+BASE = os.getenv('BASE_URL', 'http://localhost:8000').rstrip('/')
+if PROD and (not BASE.startswith('https://') or not os.getenv('SMTP_HOST') or not os.getenv('SMTP_FROM')):
+    raise RuntimeError('Production requires HTTPS BASE_URL and SMTP configuration')
+@contextmanager
+def db():
+    c = sqlite3.connect(DB, timeout=10)
+    c.row_factory = sqlite3.Row
+    c.execute('PRAGMA foreign_keys=ON')
+    try:
+        with c: yield c
+    finally: c.close()
+with db() as c:
+    c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,expires INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS resets(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,expires INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS attempts(key TEXT PRIMARY KEY,count INTEGER NOT NULL,expires INTEGER NOT NULL);''')
+def digest(s): return hashlib.sha256(s.encode()).hexdigest()
+def password_hash(p):
+    salt=secrets.token_hex(16)
+    return salt+':'+hashlib.scrypt(p.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex()
+def verify(p, stored):
+    salt, expected=stored.split(':')
+    return hmac.compare_digest(expected,hashlib.scrypt(p.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex())
+DUMMY=password_hash('not-a-real-password')
+def cookie(response,key,value,age):
+    response.set_cookie(key,value,max_age=age,httponly=True,secure=PROD,samesite='lax',path='/')
+def user(request):
+    with db() as c:
+        return c.execute('SELECT users.* FROM users JOIN sessions ON users.id=sessions.user_id WHERE token=? AND expires>?',(digest(request.cookies.get('session','')),time.time())).fetchone()
+def page(request,title,body,status=200):
+    csrf=request.cookies.get('csrf') or secrets.token_urlsafe(32)
+    body=body.replace('@@CSRF@@',html.escape(csrf,quote=True))
+    response=HTMLResponse(f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} | AuthSpace</title><style>*{{box-sizing:border-box}}body{{margin:0;background:#eef2ff;font:16px system-ui;color:#172554;min-height:100vh;display:grid;place-items:center;padding:24px}}main{{background:white;padding:36px;border-radius:22px;width:min(100%,440px);box-shadow:0 20px 60px #17255418}}small{{color:#6366f1;font-weight:bold;letter-spacing:2px}}h1{{margin:12px 0}}label{{display:block;margin-top:16px}}input,button{{width:100%;padding:13px;border-radius:9px;border:1px solid #cbd5e1;margin-top:6px;font:inherit}}button{{background:#4338ca;color:white;border:0;margin-top:24px;cursor:pointer}}a{{color:#4338ca}}.error{{color:#b91c1c}}p{{line-height:1.5}}</style><main><small>AUTHSPACE / SECURE ACCESS</small><h1>{title}</h1>{body}</main></html>''',status_code=status)
+    cookie(response,'csrf',csrf,86400)
+    return response
+
+def form(fields,button): return '<form method="post"><input type="hidden" name="csrf" value="@@CSRF@@">'+fields+f'<button>{button}</button></form>'
+EMAIL='<label>Email<input name="email" type="email" required maxlength="254" autocomplete="email"></label>'
+PASS='<label>Password<input name="password" type="password" required maxlength="128" autocomplete="current-password"></label>'
+NEW=PASS.replace('current-password','new-password')+'<label>Confirm password<input name="confirm" type="password" required maxlength="128" autocomplete="new-password"></label>'
+LINKS='<p><a href="/login">Login</a> · <a href="/signup">Create account</a> · <a href="/forgot">Forgot password?</a></p>'
+def screen(r,path,error='',status=200):
+    title,fields,button={'signup':('Create account',EMAIL+NEW,'Sign up'),'login':('Welcome back',EMAIL+PASS,'Log in'),'forgot':('Reset password',EMAIL,'Send reset link'),'reset':('Choose a new password',NEW,'Update password')}[path]
+    return page(r,title,(f'<p class="error" role="alert">{html.escape(error)}</p>' if error else '')+form(fields,button)+LINKS,status)
+def redirect(path): return RedirectResponse(path,status_code=303)
+@app.middleware('http')
+async def security(request,call_next):
+    response=await call_next(request)
+    for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}.items(): response.headers[k]=v
+    if PROD: response.headers['Strict-Transport-Security']='max-age=31536000'
+    return response
+@app.get('/health')
+def health():
+    with db() as c: c.execute('SELECT 1')
+    return {'status':'ok'}
+@app.get('/')
+def home(): return redirect('/dashboard')
+@app.get('/dashboard')
+def dashboard(r:Request):
+    u=user(r)
+    if not u: return redirect('/login')
+    return page(r,'Your dashboard','<p>Signed in as <strong>'+html.escape(u['email'])+'</strong>.</p><form method="post" action="/logout"><input type="hidden" name="csrf" value="@@CSRF@@"><button>Log out</button></form>')
+@app.get('/{path}')
+def get_form(r:Request,path:str):
+    if path not in ('signup','login','forgot','reset'): return page(r,'Not found',LINKS,404)
+    return screen(r,path)
+def send_reset(email,token):
+    link=BASE+'/reset?token='+token
+    if not os.getenv('SMTP_HOST'):
+        print('LOCAL DEVELOPMENT reset link:',link,flush=True); return
+    msg=EmailMessage(); msg['From']=os.environ['SMTP_FROM']; msg['To']=email; msg['Subject']='Reset your AuthSpace password'; msg.set_content('This link expires in 30 minutes: '+link)
+    with smtplib.SMTP(os.environ['SMTP_HOST'],int(os.getenv('SMTP_PORT','587')),timeout=10) as s:
+        s.starttls(context=ssl.create_default_context())
+        if os.getenv('SMTP_USER'): s.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD'])
+        s.send_message(msg)
+@app.post('/{path}')
+async def submit(r:Request,path:str):
+    if path not in ('signup','login','forgot','reset','logout'): return page(r,'Not found',LINKS,404)
+    raw=b''
+    async for chunk in r.stream():
+        raw+=chunk
+        if len(raw)>8192: return page(r,'Request too large',LINKS,413)
+    try: data={k:v[0] for k,v in parse_qs(raw.decode(),max_num_fields=10).items()}
+    except (ValueError,UnicodeError): return page(r,'Invalid request',LINKS,400)
+    csrf=r.cookies.get('csrf','')
+    if not csrf or not hmac.compare_digest(csrf.encode(),data.get('csrf','').encode()): return page(r,'Invalid form session','<p>Reload the form and try again.</p>'+LINKS,403)
+    now=int(time.time()); email=data.get('email','').strip().lower(); p=data.get('password','')
+    if path=='logout':
+        with db() as c: c.execute('DELETE FROM sessions WHERE token=?',(digest(r.cookies.get('session','')),))
+        response=redirect('/login'); response.delete_cookie('session',secure=PROD,httponly=True,samesite='lax'); return response
+    with db() as c:
+        c.execute('DELETE FROM attempts WHERE expires<=?',(now,))
+        key=path+':'+(r.client.host if r.client else 'unknown')
+        c.execute('INSERT INTO attempts VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1',(key,now+900))
+        if c.execute('SELECT count FROM attempts WHERE key=?',(key,)).fetchone()[0]>15: return screen(r,path,'Too many attempts. Try again in 15 minutes.',429)
+    if path in ('signup','login','forgot') and (len(email)>254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email)): return screen(r,path,'Enter a valid email.',400)
+    if path in ('signup','reset') and (not 12<=len(p)<=128 or p!=data.get('confirm')): return screen(r,path,'Use 12–128 characters and matching passwords.',400)
+    if path=='signup':
+        try:
+            with db() as c: c.execute('INSERT INTO users(email,password) VALUES(?,?)',(email,password_hash(p)))
+        except sqlite3.IntegrityError: return screen(r,path,'Unable to create account. Try login or another email.',400)
+        return redirect('/login')
+    if path=='login':
+        with db() as c:
+            u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
+            if len(p)>128 or not verify(p,u['password'] if u else DUMMY) or not u: return screen(r,path,'Invalid email or password.',401)
+            token=secrets.token_urlsafe(32)
+            c.execute('DELETE FROM sessions WHERE expires<=? OR token=?',(now,digest(r.cookies.get('session',''))))
+            c.execute('INSERT INTO sessions VALUES(?,?,?)',(digest(token),u['id'],now+86400))
+        response=redirect('/dashboard'); cookie(response,'session',token,86400); return response
+    if path=='forgot':
+        with db() as c:
+            u=c.execute('SELECT id FROM users WHERE email=?',(email,)).fetchone()
+            if u:
+                token=secrets.token_urlsafe(32); c.execute('DELETE FROM resets WHERE user_id=? OR expires<=?',(u['id'],now)); c.execute('INSERT INTO resets VALUES(?,?,?)',(digest(token),u['id'],now+1800))
+        if u:
+            try: send_reset(email,token)
+            except (OSError,smtplib.SMTPException): print('Reset email delivery failed',flush=True)
+        return page(r,'Check your email','<p>If the account exists, a reset link will be sent.</p>'+LINKS)
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        row=c.execute('SELECT user_id FROM resets WHERE token=? AND expires>?',(digest(r.query_params.get('token','')),now)).fetchone()
+        if not row: return screen(r,path,'Invalid or expired reset link.',400)
+        uid=row['user_id']; c.execute('UPDATE users SET password=? WHERE id=?',(password_hash(p),uid)); c.execute('DELETE FROM resets WHERE user_id=?',(uid,)); c.execute('DELETE FROM sessions WHERE user_id=?',(uid,))
+    return redirect('/login')
