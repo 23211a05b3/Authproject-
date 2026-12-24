@@ -9,15 +9,44 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 PROD = os.getenv('APP_ENV') == 'production'
 DB = os.getenv('DATABASE_PATH', 'auth.db')
 BASE = os.getenv('BASE_URL', 'http://localhost:8000').rstrip('/')
-if PROD and (not BASE.startswith('https://') or not os.getenv('SMTP_HOST') or not os.getenv('SMTP_FROM')):
-    raise RuntimeError('Production requires HTTPS BASE_URL and SMTP configuration')
+import psycopg
+from psycopg.rows import dict_row
+import json
+from urllib.request import Request as MailRequest, urlopen
+PG=os.getenv('DATABASE_URL')
+API=os.getenv('RESEND_API_KEY')
+TEST_EMAIL=os.getenv('RESET_TEST_EMAIL','').strip().lower()
+if PROD and 'resend.dev' in os.getenv('EMAIL_FROM','') and not TEST_EMAIL:
+    raise RuntimeError('Test sender requires RESET_TEST_EMAIL')
+if PROD and (not BASE.startswith('https://') or not PG or not API or not os.getenv('EMAIL_FROM')):
+    raise RuntimeError('Set HTTPS BASE_URL, DATABASE_URL, RESEND_API_KEY and EMAIL_FROM')
+
+class Database:
+    def __init__(self, connection):
+        self.connection=connection
+    def execute(self, sql, params=()):
+        if PG:
+            sql=sql.replace('?', '%s')
+        return self.connection.execute(sql, params)
+    def executescript(self, schema):
+        if PG:
+            schema=schema.replace('id INTEGER PRIMARY KEY','id SERIAL PRIMARY KEY')
+        for statement in schema.split(';'):
+            if statement.strip():
+                self.execute(statement)
+
 @contextmanager
 def db():
+    if PG:
+        options=dict(sslmode='verify-full',sslrootcert='/etc/ssl/certs/ca-certificates.crt') if PROD else {}
+        with psycopg.connect(PG,connect_timeout=10,row_factory=dict_row,**options) as conn:
+            yield Database(conn)
+        return
     c = sqlite3.connect(DB, timeout=10)
     c.row_factory = sqlite3.Row
     c.execute('PRAGMA foreign_keys=ON')
     try:
-        with c: yield c
+        with c: yield Database(c)
     finally: c.close()
 with db() as c:
     c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL);
@@ -51,6 +80,8 @@ NEW=PASS.replace('current-password','new-password')+'<label>Confirm password<inp
 LINKS='<p><a href="/login">Login</a> · <a href="/signup">Create account</a> · <a href="/forgot">Forgot password?</a></p>'
 def screen(r,path,error='',status=200):
     title,fields,button={'signup':('Create account',EMAIL+NEW,'Sign up'),'login':('Welcome back',EMAIL+PASS,'Log in'),'forgot':('Reset password',EMAIL,'Send reset link'),'reset':('Choose a new password',NEW,'Update password')}[path]
+    if path=='forgot' and TEST_EMAIL:
+        fields='<p>Test mode. Only the site owner can receive a reset email.</p>'+fields
     return page(r,title,(f'<p class="error" role="alert">{html.escape(error)}</p>' if error else '')+form(fields,button)+LINKS,status)
 def redirect(path): return RedirectResponse(path,status_code=303)
 @app.middleware('http')
@@ -76,6 +107,15 @@ def get_form(r:Request,path:str):
     return screen(r,path)
 def send_reset(email,token):
     link=BASE+'/reset?token='+token
+    if API:
+        payload={'from':os.environ['EMAIL_FROM'],'to':[email],
+                 'subject':'Reset your AuthSpace password',
+                 'text':'Use this link within 30 minutes: '+link}
+        req=MailRequest('https://api.resend.com/emails',data=json.dumps(payload).encode(),
+                        headers={'Authorization':'Bearer '+API,'Content-Type':'application/json','User-Agent':'AuthSpace/1.0'})
+        with urlopen(req,timeout=10) as response:
+            response.read()
+        return
     if not os.getenv('SMTP_HOST'):
         print('LOCAL DEVELOPMENT reset link:',link,flush=True); return
     msg=EmailMessage(); msg['From']=os.environ['SMTP_FROM']; msg['To']=email; msg['Subject']='Reset your AuthSpace password'; msg.set_content('This link expires in 30 minutes: '+link)
@@ -101,14 +141,14 @@ async def submit(r:Request,path:str):
     with db() as c:
         c.execute('DELETE FROM attempts WHERE expires<=?',(now,))
         key=path+':'+(r.client.host if r.client else 'unknown')
-        c.execute('INSERT INTO attempts VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1',(key,now+900))
-        if c.execute('SELECT count FROM attempts WHERE key=?',(key,)).fetchone()[0]>15: return screen(r,path,'Too many attempts. Try again in 15 minutes.',429)
+        c.execute('INSERT INTO attempts VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=attempts.count+1',(key,now+900))
+        if c.execute('SELECT count FROM attempts WHERE key=?',(key,)).fetchone()["count"]>15: return screen(r,path,'Too many attempts. Try again in 15 minutes.',429)
     if path in ('signup','login','forgot') and (len(email)>254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email)): return screen(r,path,'Enter a valid email.',400)
     if path in ('signup','reset') and (not 12<=len(p)<=128 or p!=data.get('confirm')): return screen(r,path,'Use 12–128 characters and matching passwords.',400)
     if path=='signup':
         try:
             with db() as c: c.execute('INSERT INTO users(email,password) VALUES(?,?)',(email,password_hash(p)))
-        except sqlite3.IntegrityError: return screen(r,path,'Unable to create account. Try login or another email.',400)
+        except (sqlite3.IntegrityError, psycopg.errors.UniqueViolation): return screen(r,path,'Unable to create account. Try login or another email.',400)
         return redirect('/login')
     if path=='login':
         with db() as c:
@@ -119,17 +159,22 @@ async def submit(r:Request,path:str):
             c.execute('INSERT INTO sessions VALUES(?,?,?)',(digest(token),u['id'],now+86400))
         response=redirect('/dashboard'); cookie(response,'session',token,86400); return response
     if path=='forgot':
+        if TEST_EMAIL and email!=TEST_EMAIL:
+            return screen(r,path,'Email delivery is limited to the site owner.',403)
         with db() as c:
             u=c.execute('SELECT id FROM users WHERE email=?',(email,)).fetchone()
             if u:
                 token=secrets.token_urlsafe(32); c.execute('DELETE FROM resets WHERE user_id=? OR expires<=?',(u['id'],now)); c.execute('INSERT INTO resets VALUES(?,?,?)',(digest(token),u['id'],now+1800))
         if u:
             try: send_reset(email,token)
-            except (OSError,smtplib.SMTPException): print('Reset email delivery failed',flush=True)
+            except (OSError,smtplib.SMTPException) as exc:
+                print('Reset delivery failed',getattr(exc,'code',type(exc).__name__),flush=True)
+                if TEST_EMAIL:
+                    return screen(r,path,'Could not send the email. Please try again later.',503)
         return page(r,'Check your email','<p>If the account exists, a reset link will be sent.</p>'+LINKS)
     with db() as c:
-        c.execute('BEGIN IMMEDIATE')
-        row=c.execute('SELECT user_id FROM resets WHERE token=? AND expires>?',(digest(r.query_params.get('token','')),now)).fetchone()
+        if not PG: c.execute('BEGIN IMMEDIATE')
+        row=c.execute('DELETE FROM resets WHERE token=? AND expires>? RETURNING user_id',(digest(r.query_params.get('token','')),now)).fetchone()
         if not row: return screen(r,path,'Invalid or expired reset link.',400)
         uid=row['user_id']; c.execute('UPDATE users SET password=? WHERE id=?',(password_hash(p),uid)); c.execute('DELETE FROM resets WHERE user_id=?',(uid,)); c.execute('DELETE FROM sessions WHERE user_id=?',(uid,))
     return redirect('/login')
