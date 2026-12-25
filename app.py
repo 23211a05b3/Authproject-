@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-PROD = os.getenv('APP_ENV') == 'production'
+PROD = os.getenv('APP_ENV') == 'production' or os.getenv('VERCEL') == '1'
 DB = os.getenv('DATABASE_PATH', 'auth.db')
 BASE = os.getenv('BASE_URL', 'http://localhost:8000').rstrip('/')
 import psycopg
@@ -39,7 +39,7 @@ from psycopg_pool import ConnectionPool
 from starlette.concurrency import run_in_threadpool
 
 if PG:
-    options=dict(sslmode='verify-full',sslrootcert='/etc/ssl/certs/ca-certificates.crt') if PROD else {}
+    options=dict(sslmode='verify-full',sslrootcert=ssl.get_default_verify_paths().cafile or 'system') if PROD else {}
     pool=ConnectionPool(PG, min_size=1, max_size=5, timeout=12, open=True,
                         kwargs=dict(connect_timeout=10,row_factory=dict_row,**options),
                         check=ConnectionPool.check_connection)
