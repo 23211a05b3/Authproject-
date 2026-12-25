@@ -45,7 +45,7 @@ if PG:
                         check=ConnectionPool.check_connection)
 
 @contextmanager
-def db():
+def connection():
     if PG:
         with pool.connection() as conn:
             yield Database(conn)
@@ -56,11 +56,35 @@ def db():
     try:
         with c: yield Database(c)
     finally: c.close()
-with db() as c:
-    c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL);
+from threading import Lock
+
+_schema_lock = Lock()
+_schema_ready = False
+
+def ensure_schema():
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:
+            return
+        with connection() as c:
+            c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS resets(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS attempts(key TEXT PRIMARY KEY,count INTEGER NOT NULL,expires INTEGER NOT NULL);''')
+        _schema_ready = True
+
+@contextmanager
+def db():
+    ensure_schema()
+    with connection() as c:
+        yield c
+
+@app.exception_handler(psycopg.OperationalError)
+async def unavailable(request, exc):
+    return HTMLResponse('<h1>Database temporarily unavailable</h1><p>Please try again in a few seconds.</p><a href="/login">Return to login</a>', status_code=503, headers={'Retry-After':'5','Cache-Control':'no-store'})
+
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def password_hash(p):
     salt=secrets.token_hex(16)
@@ -72,6 +96,8 @@ DUMMY=password_hash('not-a-real-password')
 def cookie(response,key,value,age):
     response.set_cookie(key,value,max_age=age,httponly=True,secure=PROD,samesite='lax',path='/')
 def user(request):
+    if not request.cookies.get("session"):
+        return None
     with db() as c:
         return c.execute('SELECT users.* FROM users JOIN sessions ON users.id=sessions.user_id WHERE token=? AND expires>?',(digest(request.cookies.get('session','')),time.time())).fetchone()
 def page(request,title,body,status=200):
@@ -99,11 +125,16 @@ async def security(request,call_next):
     if PROD: response.headers['Strict-Transport-Security']='max-age=31536000'
     return response
 @app.get('/health')
-def health():
+async def health():
+    # Render checks process liveness even while PostgreSQL is waking up.
+    return {'status':'ok'}
+
+@app.get('/ready')
+def ready():
     with db() as c: c.execute('SELECT 1')
     return {'status':'ok'}
 @app.get('/')
-def home(): return redirect('/dashboard')
+def home(r:Request): return redirect('/dashboard' if r.cookies.get('session') else '/login')
 @app.get('/dashboard')
 def dashboard(r:Request):
     u=user(r)
